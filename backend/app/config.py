@@ -8,7 +8,7 @@ class Settings(BaseSettings):
     allowed_origins: str = "http://localhost:5173"   # set your real domain in production
     data_dir: Path = Path("data")
     database_url: str = "postgresql://teachmate:teachem@localhost:5432/teachmate_db"
-    redis_url: str = "rediss://default:gQAAAAAAA8bSAAIgcDI1NTRjYWY3MTNiMDg0MTI2YmFhMTkxNDI1Zjk1MWIwOQ@equipped-muskox-247506.upstash.io:6379"
+    redis_url: str = "redis://localhost:6379"
 
     # Limits
     max_upload_mb: int = 50
