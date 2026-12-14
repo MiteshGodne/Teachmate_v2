@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Phase 1: CREATE TABLE IF NOT EXISTS never alters an existing table, so add new columns explicitly
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS source_kind TEXT;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS source_url  TEXT;
 CREATE INDEX IF NOT EXISTS jobs_status_idx ON jobs (status, created_at);
 """
 
@@ -50,11 +53,13 @@ class JobStore:
         except Exception:
             return False
 
-    def create(self, job_id: str, ext: str, language: str, script_mode: str, client_ip: str):
+    def create(self, job_id: str, ext: str, language: str, script_mode: str, client_ip: str,
+               source_kind: str = "slides", source_url: str = ""):
         with self.pool.connection() as conn:
             conn.execute(
-                "INSERT INTO jobs (id, ext, language, script_mode, client_ip) VALUES (%s,%s,%s,%s,%s)",
-                (job_id, ext, language, script_mode, client_ip),
+                "INSERT INTO jobs (id, ext, language, script_mode, client_ip, source_kind, source_url) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                (job_id, ext, language, script_mode, client_ip, source_kind, source_url or None),
             )
 
     def update(self, job_id: str, **fields):
@@ -82,6 +87,7 @@ class JobStore:
             "progress": j["progress"], "error": j["error"],
             "slides": j["slides"], "duration": j["duration"],
             "has_subtitles": bool(j["srt_path"]),
+            "source_kind": j.get("source_kind"),
         }
         if j["status"] == "queued":
             out["queue_position"] = self.queue_position(job_id)
@@ -137,4 +143,4 @@ class JobStore:
 
 from .config import settings  # noqa: E402
 
-store = JobStore(settings.database_url)   
+store = JobStore(settings.database_url)

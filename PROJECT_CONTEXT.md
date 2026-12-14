@@ -81,7 +81,7 @@ Non-slide kinds narrate their body text (script_mode forced to "slide"). A lone 
 
 ## Roadmap (do ONE phase per chat, in order)
 - [x] Phase 0  Cleanup: rotate leaked Redis creds, default redis_url = localhost, rename DockerFile -> Dockerfile, branch multimodal-rag
-- [ ] Phase 1  Multimodal input adapters  (code written; tick after the curl tests below pass)
+- [x] Phase 1  Multimodal input adapters (done; tested: docx, image, URL)
 - [ ] Phase 2  LLM layer: llm.py (google-genai, behind the interface above), config keys (llm_provider, gemini_api_key,
               llm_model, embed_model, llm_workers), `scripting` stage between parsing and narrating, image captions for
               image sections, styles faithful|explain|teacher, narration written natively in the target language,
@@ -112,12 +112,19 @@ Each valid job produces a playable MP4 (image one is silent for now). Existing p
 ## Env vars
 ALLOWED_ORIGINS, DATABASE_URL, REDIS_URL, DATA_DIR, MAX_UPLOAD_MB, MAX_SLIDES, RATE_LIMIT_PER_HOUR, TTS_PROVIDER
 New pip deps in Phase 1: pillow, httpx, trafilatura
+GEMINI_API_KEY (Phase 2; goes only in backend/.env, never committed)
+
 
 ## Known deviations / notes
 - Adapters are plain `load()` functions in modules (not classes); `report` is an optional 3rd argument.
 - Documents (docx/doc/odt/rtf) go LibreOffice -> PDF -> text -> ~700-char cards; PDFs uploaded directly are treated as slides (rendered pages).
 - Cards render Devanagari text only approximately (Pillow without raqm shaping) — check Hindi/Marathi documents visually.
 - One image per job in Phase 1.
+- URL fetch sends a descriptive User-Agent (Wikimedia policy); sites that return 401/403/429 give a "blocks automated access" error.
+- Tested on Windows with 3 terminals (uvicorn app.main:app --reload, python -m app.worker, npm run dev). No Docker used locally.
+- URL pages: boilerplate sections (References, External links, See also...) are dropped and only the first MAX_URL_SECTIONS (30) sections are used, instead of failing on long pages. Phase 2/3 (LLM + RAG) should summarize rather than truncate.
+- pysocks added to requirements (needed on the dev machine, likely because of a proxy/VPN setting).
+- Ctrl+C on the arq worker on Windows prints an AttributeError about signal.SIGUSR1; harmless.
 
 ## How to continue in a new chat
 Opening prompt:

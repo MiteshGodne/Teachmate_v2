@@ -15,9 +15,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from .config import settings
+from .errors import PipelineError
 from .jobs import store
 from .utils.audio_generator import VOICES
-from .utils.file_validation import ALLOWED_EXTENSIONS
+from .utils.file_validation import ALLOWED_EXTENSIONS, KIND_BY_EXT
+from .utils.url_safety import assert_public_url
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("teachmate")
@@ -104,9 +106,13 @@ async def health(request: Request):
 @app.get("/api/config")
 def public_config():
     """Single source of truth for the UI, so frontend and backend limits can't drift apart."""
+    by_kind: dict[str, list[str]] = {}
+    for ext, kind in sorted(KIND_BY_EXT.items()):
+        by_kind.setdefault(kind, []).append(ext)
     return {
         "max_upload_mb": settings.max_upload_mb,
-        "extensions": sorted(ALLOWED_EXTENSIONS),
+        "extensions": sorted(ALLOWED_EXTENSIONS),      # flat list, kept for the current frontend
+        "inputs": {**by_kind, "url": True},            # grouped by kind, for the Phase 4 UI
         "languages": [[c, LANGUAGE_NAMES.get(c, c)] for c in VOICES],
     }
 
@@ -114,13 +120,28 @@ def public_config():
 @app.post("/api/jobs", status_code=202)
 async def create_job(
     request: Request,
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(None),
+    url: str = Form(""),
     language: str = Form("en"),
     script_mode: str = Form("auto"),
 ):
-    ext = Path(file.filename or "").suffix.lower()
-    if ext not in ALLOWED_EXTENSIONS:
-        raise HTTPException(400, f"Unsupported file type. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}")
+    url = url.strip()
+    has_file = bool(file and file.filename)
+    if has_file == bool(url):
+        raise HTTPException(400, "Send either a file or a URL (exactly one).")
+
+    if has_file:
+        ext = Path(file.filename or "").suffix.lower()
+        kind = KIND_BY_EXT.get(ext)
+        if not kind:
+            raise HTTPException(400, f"Unsupported file type. Allowed: {', '.join(sorted(ALLOWED_EXTENSIONS))}")
+    else:
+        try:
+            await run_in_threadpool(assert_public_url, url)     # fast fail; the worker re-checks every redirect
+        except PipelineError as e:
+            raise HTTPException(400, str(e))
+        ext, kind = "", "url"
+
     if language not in VOICES:
         raise HTTPException(400, f"Unsupported language. Allowed: {', '.join(VOICES)}")
     if script_mode not in SCRIPT_MODES:
@@ -134,23 +155,25 @@ async def create_job(
     job_id = uuid.uuid4().hex
     work = settings.jobs_dir / job_id / "work"
     work.mkdir(parents=True)
-    src = work / f"source{ext}"          # never use the client's filename on disk
 
-    limit, size = settings.max_upload_mb * 1024 * 1024, 0
-    try:
-        with open(src, "wb") as out:
-            while chunk := await file.read(1024 * 1024):
-                size += len(chunk)
-                if size > limit:
-                    raise HTTPException(413, f"File too large. Maximum is {settings.max_upload_mb} MB.")
-                await run_in_threadpool(out.write, chunk)
-    except BaseException:
-        shutil.rmtree(work.parent, ignore_errors=True)
-        raise
+    if has_file:
+        src = work / f"source{ext}"          # never use the client's filename on disk
+        limit, size = settings.max_upload_mb * 1024 * 1024, 0
+        try:
+            with open(src, "wb") as out:
+                while chunk := await file.read(1024 * 1024):
+                    size += len(chunk)
+                    if size > limit:
+                        raise HTTPException(413, f"File too large. Maximum is {settings.max_upload_mb} MB.")
+                    await run_in_threadpool(out.write, chunk)
+        except BaseException:
+            shutil.rmtree(work.parent, ignore_errors=True)
+            raise
 
-    await run_in_threadpool(store.create, job_id, ext, language, script_mode, ip)
+    spec = {"kind": kind, "ext": ext, "url": url}
+    await run_in_threadpool(store.create, job_id, ext, language, script_mode, ip, kind, url)
     try:
-        await request.app.state.queue.enqueue_job("process_job", job_id, ext, language, script_mode)
+        await request.app.state.queue.enqueue_job("process_job", job_id, spec, language, script_mode)
     except Exception:
         log.exception("job=%s could not be queued", job_id)
         await run_in_threadpool(store.update, job_id, status="failed", stage="failed",

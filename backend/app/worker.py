@@ -3,7 +3,6 @@ import logging
 import os
 import shutil
 import time
-from pathlib import Path
 
 from arq import cron, run_worker
 from arq.connections import RedisSettings
@@ -25,9 +24,8 @@ async def shutdown(ctx):
     await asyncio.to_thread(store.close)
 
 
-async def process_job(ctx, job_id: str, ext: str, language: str, script_mode: str):
-    src: Path = settings.jobs_dir / job_id / "work" / f"source{ext}"
-    await asyncio.to_thread(run_pipeline, job_id, src, ext, language, script_mode, store)
+async def process_job(ctx, job_id: str, spec: dict, language: str, script_mode: str):
+    await asyncio.to_thread(run_pipeline, job_id, spec, language, script_mode, store)
 
 
 def _cleanup():
