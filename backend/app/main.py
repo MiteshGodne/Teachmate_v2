@@ -12,11 +12,12 @@ from arq.connections import RedisSettings
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 
 from .config import settings
 from .errors import PipelineError
 from .jobs import store
+from .llm import STYLES, enabled as llm_enabled
 from .utils.audio_generator import VOICES
 from .utils.file_validation import ALLOWED_EXTENSIONS, KIND_BY_EXT
 from .utils.url_safety import assert_public_url
@@ -25,7 +26,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("teachmate")
 
 JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
-SCRIPT_MODES = {"auto", "notes", "slide"}
+SCRIPT_MODES = {"auto", "notes", "slide", "ai"}
 TERMINAL = {"done", "failed", "cancelled"}
 LANGUAGE_NAMES = {"en": "English", "hi": "Hindi", "mr": "Marathi", "es": "Spanish", "fr": "French", "de": "German"}
 
@@ -43,6 +44,8 @@ async def lifespan(app: FastAPI):
     for name, ok in _binaries().items():
         if not ok:
             log.warning("Required binary missing: %s", name)
+    if not llm_enabled():
+        log.warning("No Gemini key configured: AI narration and image captions are disabled")
     await run_in_threadpool(store.open)
     app.state.queue = await create_pool(RedisSettings.from_dsn(settings.redis_url))
     yield
@@ -114,6 +117,9 @@ def public_config():
         "extensions": sorted(ALLOWED_EXTENSIONS),      # flat list, kept for the current frontend
         "inputs": {**by_kind, "url": True},            # grouped by kind, for the Phase 4 UI
         "languages": [[c, LANGUAGE_NAMES.get(c, c)] for c in VOICES],
+        "ai_available": llm_enabled(),                 # Phase 2: lets the UI offer script_mode "ai"
+        "styles": list(STYLES),
+        "default_style": settings.narration_style,
     }
 
 
@@ -124,8 +130,10 @@ async def create_job(
     url: str = Form(""),
     language: str = Form("en"),
     script_mode: str = Form("auto"),
+    style: str = Form(""),
 ):
     url = url.strip()
+    style = style.strip() or settings.narration_style
     has_file = bool(file and file.filename)
     if has_file == bool(url):
         raise HTTPException(400, "Send either a file or a URL (exactly one).")
@@ -146,6 +154,8 @@ async def create_job(
         raise HTTPException(400, f"Unsupported language. Allowed: {', '.join(VOICES)}")
     if script_mode not in SCRIPT_MODES:
         raise HTTPException(400, "Invalid script_mode")
+    if style not in STYLES:
+        raise HTTPException(400, f"Invalid style. Allowed: {', '.join(STYLES)}")
 
     ip = request.client.host if request.client else "unknown"
     await _rate_limit(request, ip)
@@ -170,7 +180,7 @@ async def create_job(
             shutil.rmtree(work.parent, ignore_errors=True)
             raise
 
-    spec = {"kind": kind, "ext": ext, "url": url}
+    spec = {"kind": kind, "ext": ext, "url": url, "style": style}
     await run_in_threadpool(store.create, job_id, ext, language, script_mode, ip, kind, url)
     try:
         await request.app.state.queue.enqueue_job("process_job", job_id, spec, language, script_mode)
@@ -252,6 +262,23 @@ def job_video(job_id: str, download: bool = False):
 def job_subtitles(job_id: str):
     path = _result_file(job_id, "srt_path")
     return FileResponse(path, media_type="application/x-subrip", filename="lecture.srt")
+
+
+@app.get("/api/jobs/{job_id}/script")
+def job_script(job_id: str, download: bool = False):
+    """The narration per section: [{index, title, script, source: ai|fallback|text|empty}] (JSON, or a .txt download)."""
+    _valid_id(job_id)
+    job = store.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found or expired")
+    if job["status"] != "done" or not job.get("scripts"):
+        raise HTTPException(409, "Script not ready")
+    if download:
+        text = "\n\n".join(f"[{s['index']}] {s.get('title') or ''}".rstrip() + f"\n{s['script']}"
+                           for s in job["scripts"])
+        return PlainTextResponse(text, headers={"Content-Disposition": 'attachment; filename="lecture_script.txt"'})
+    return {"job_id": job_id, "language": job["language"], "script_mode": job["script_mode"],
+            "sections": job["scripts"]}
 
 
 @app.delete("/api/jobs/{job_id}", status_code=204)

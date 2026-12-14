@@ -71,7 +71,7 @@ def generate_audio_files(scripts: list[str], lang: str, report) -> list[Path | N
         try:
             for n, fut in enumerate(as_completed(futures), 1):
                 results[futures[fut]] = fut.result()
-                report("narrating", 40 + 30 * n / len(scripts))
+                report("narrating", 50 + 20 * n / len(scripts))     # Phase 2: scripting uses 36-50
         except Exception:
             for f in futures:
                 f.cancel()      # don't keep synthesizing slides for a doomed job

@@ -1,4 +1,5 @@
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
 SCHEMA = """
@@ -20,15 +21,13 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
--- Phase 1: CREATE TABLE IF NOT EXISTS never alters an existing table, so add new columns explicitly
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS source_kind TEXT;
-ALTER TABLE jobs ADD COLUMN IF NOT EXISTS source_url  TEXT;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS source_url TEXT;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS scripts JSONB;  
 CREATE INDEX IF NOT EXISTS jobs_status_idx ON jobs (status, created_at);
 """
 
-# Only these columns may be changed through update() (guards the f-string below)
-UPDATABLE = {"status", "stage", "progress", "error", "video_path", "srt_path", "slides", "duration"}
-
+UPDATABLE = {"status", "stage", "progress", "error", "video_path", "srt_path", "slides", "duration", "scripts"}
 
 class JobStore:
     """Job state in Postgres: survives restarts and is shared by the API and the worker."""
@@ -69,9 +68,10 @@ class JobStore:
         if not fields:
             return
         sets = ", ".join(f"{k} = %s" for k in fields)
+        values = [Jsonb(v) if k == "scripts" and v is not None else v for k, v in fields.items()]
         with self.pool.connection() as conn:
             conn.execute(f"UPDATE jobs SET {sets}, updated_at = now() WHERE id = %s",
-                         (*fields.values(), job_id))
+                         (*values, job_id))
 
     def get(self, job_id: str) -> dict | None:
         with self.pool.connection() as conn:
@@ -87,6 +87,7 @@ class JobStore:
             "progress": j["progress"], "error": j["error"],
             "slides": j["slides"], "duration": j["duration"],
             "has_subtitles": bool(j["srt_path"]),
+            "has_script": bool(j.get("scripts")),
             "source_kind": j.get("source_kind"),
         }
         if j["status"] == "queued":
@@ -122,7 +123,7 @@ class JobStore:
             return conn.execute(
                 "SELECT count(*) AS n FROM jobs WHERE status IN ('queued','running')").fetchone()["n"]
 
-    # --- used by the worker's cleanup task ---
+    # used by the worker's cleanup task
     def stuck_ids(self, minutes: int) -> list[str]:
         with self.pool.connection() as conn:
             rows = conn.execute(
@@ -141,6 +142,5 @@ class JobStore:
         return [r["id"] for r in rows]
 
 
-from .config import settings  # noqa: E402
-
+from .config import settings
 store = JobStore(settings.database_url)

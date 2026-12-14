@@ -2,40 +2,38 @@ import logging
 import shutil
 from pathlib import Path
 
+from . import llm
 from .config import settings
 from .errors import JobCancelled, PipelineError
 from .inputs import get_adapter
 from .jobs import JobStore
-from .models import Section
+from .scripting import build_scripts, will_use_ai
 from .utils.audio_generator import generate_audio_files
 from .utils.card_renderer import render_card
 from .utils.file_validation import validate_upload
-from .utils.ppt_parser import pick_script
 from .utils.video_creator import build_video
 
 log = logging.getLogger(__name__)
 
 
-def _script_for(section: Section, mode: str) -> str:
-    return pick_script({"notes": section.notes, "body": section.body}, mode)
-
-
 def run_pipeline(job_id: str, spec: dict, language: str, script_mode: str, store: JobStore):
-    """spec = {"kind": "slides|document|image|url", "ext": ".pptx" (or ""), "url": "..." (or "")}"""
+    """spec = {"kind": "slides|document|image|url", "ext": ".pptx" (or ""), "url": "..." (or ""),
+    "style": "faithful|explain|teacher" (optional)}"""
     kind = spec["kind"]
+    style = spec.get("style") or settings.narration_style
     job_dir = settings.jobs_dir / job_id          # data/jobs/<id>/
     work = job_dir / "work"                       # data/jobs/<id>/work/
     out_dir = job_dir / "out"
     work.mkdir(parents=True, exist_ok=True)
 
     def report(stage: str, pct: float):
-        # Called often, so it doubles as the cancel checkpoint.
         if store.is_cancelled(job_id):
             raise JobCancelled()
         store.update(job_id, stage=stage, progress=int(pct))
 
     try:
-        log.info("job=%s started kind=%s ext=%s lang=%s", job_id, kind, spec.get("ext"), language)
+        log.info("job=%s started kind=%s ext=%s lang=%s mode=%s style=%s",
+                 job_id, kind, spec.get("ext"), language, script_mode, style)
         store.update(job_id, status="running")
         report("validating", 5)
 
@@ -49,18 +47,20 @@ def run_pipeline(job_id: str, spec: dict, language: str, script_mode: str, store
         if not sections:
             raise PipelineError("Nothing to turn into a video.")
 
-        # Sections without their own picture (documents, web pages) get a generated text card
-        report("rendering", 36)
+        report("scripting" if will_use_ai(kind, script_mode) else "rendering", 36)
+        scripts, script_meta = build_scripts(sections, kind, language, style, script_mode, report)
+        store.update(job_id, scripts=script_meta)
+
         for s in sections:
             if s.image is None:
                 s.image = render_card(s.title or s.source, s.body, work / "cards" / f"card_{s.index:04d}.png")
 
-        # Speaker notes only exist for slides, so other kinds always narrate their body text
-        mode = script_mode if kind == "slides" else "slide"
-        scripts = [_script_for(s, mode)[: settings.max_script_chars].strip() for s in sections]
-
-        # A lone image is allowed to be silent until Phase 2 adds AI image captions
-        if not any(scripts) and kind != "image":
+        if not any(scripts):
+            if kind == "image":
+                raise PipelineError(
+                    "Narrating an image needs the AI service, which isn't available right now. Please try again in a minute."
+                    if llm.enabled() else
+                    "Narrating an image needs the AI service, which isn't configured on this server.")
             raise PipelineError("No narration text found. Add speaker notes, or use a file with real text "
                                 "(scanned or image-only files can't be narrated).")
         if sum(len(s) for s in scripts) > settings.max_total_chars:
@@ -85,4 +85,4 @@ def run_pipeline(job_id: str, spec: dict, language: str, script_mode: str, store
         log.exception("job=%s crashed", job_id)
         store.update(job_id, status="failed", stage="failed", error="Something went wrong on our side.")
     finally:
-        shutil.rmtree(work, ignore_errors=True)   # source file + intermediates are never kept
+        shutil.rmtree(work, ignore_errors=True)  
