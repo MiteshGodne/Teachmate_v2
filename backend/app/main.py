@@ -25,8 +25,7 @@ log = logging.getLogger("teachmate")
 JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 SCRIPT_MODES = {"auto", "notes", "slide"}
 TERMINAL = {"done", "failed", "cancelled"}
-LANGUAGE_NAMES = {"en": "English", "hi": "Hindi", "mr": "Marathi",
-                  "es": "Spanish", "fr": "French", "de": "German"}
+LANGUAGE_NAMES = {"en": "English", "hi": "Hindi", "mr": "Marathi", "es": "Spanish", "fr": "French", "de": "German"}
 
 
 def _binaries() -> dict[str, bool]:
